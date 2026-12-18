@@ -2,6 +2,7 @@
 
 use std::{env, fs::File};
 use std::io::Write;
+use std::path::Path;
 use chrono::Local;
 use eframe::egui::{self};
 // use cocoa::appkit::NSApp;
@@ -88,18 +89,27 @@ fn main() -> Result<(), anyhow::Error> {
 
   // settings population
   plugin.load_config()?;
-  plugin.projects_file = plugin.get_projects_file().to_str().unwrap().to_string();
-  plugin.projects_folder = if plugin.projects_file == "" {
+  plugin.auto_detect_project = plugin.get_auto_detect_project();
+  plugin.projects_file = plugin.get_projects_file().to_string_lossy().to_string();
+  if plugin.auto_detect_project && !plugin.use_most_recent_kicad_project() {
+    info!("Could not find a recent KiCad project, using configured path");
+  }
+  plugin.projects_folder = if plugin.projects_file.is_empty() {
       "".to_string()
-  } else { 
-      plugin.get_projects_file().parent().expect("Uh os problem").to_str().unwrap().to_string()
+  } else {
+      Path::new(&plugin.projects_file)
+        .parent()
+        .expect("Uh os problem")
+        .to_str()
+        .unwrap()
+        .to_string()
   };
   plugin.symbol = plugin.get_symbol_file().to_str().unwrap().to_string();
   plugin.footprint = plugin.get_footprint_folder().to_str().unwrap().to_string();
   plugin.api_key = plugin.get_api_key();
   plugin.api_url = plugin.get_api_url();
 
-  let _ = eframe::run_simple_native(
+  if let Err(error) = eframe::run_simple_native(
     "kicad-wakatime ^_^",
     native_options,
     move |ctx, _frame| {
@@ -126,7 +136,9 @@ fn main() -> Result<(), anyhow::Error> {
       };
       ctx.request_repaint();
     }
-  );
+  ) {
+    error!("Could not open kicad-wakatime window: {error}");
+  }
 
   Ok(())
 }

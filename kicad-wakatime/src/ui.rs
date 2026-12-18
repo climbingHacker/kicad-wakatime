@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_modal::Modal;
+use log::warn;
 // use log::debug;
 
 use crate::Plugin;
@@ -12,7 +13,7 @@ pub trait Ui {
 
 impl Ui for Plugin {
   fn draw_ui(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) -> Result<(), anyhow::Error> {
-    let projects_file = self.get_projects_file();
+    let projects_file = PathBuf::from(&self.projects_file);
     let api_key = self.get_api_key();
     let api_url = self.get_api_url();
     let status = if !self.first_iteration_finished {
@@ -33,9 +34,22 @@ impl Ui for Plugin {
       ui.label(RichText::new("kicad-wakatime settings ^w^").size(16.0));
       ui.add_space(10.0);
       ui.label("KiCAD project:");
-      // ui.text_edit_singleline(&mut self.watched_folder);
+      if ui.checkbox(
+        &mut self.auto_detect_project,
+        "Auto-detect most recent project from KiCad's settings",
+      ).changed() && self.auto_detect_project {
+        if !self.use_most_recent_kicad_project() {
+          warn!("Could not find a recent KiCad project");
+        }
+      }
       ui.monospace(format!("{:?}", self.projects_file));
-      if ui.button("select .kicad_pro file").clicked() {
+      if self.auto_detect_project {
+        if ui.button("refresh from KiCad").clicked()
+          && !self.use_most_recent_kicad_project()
+        {
+          warn!("Could not find a recent KiCad project");
+        }
+      } else if ui.button("select .kicad_pro file").clicked() {
         if let Some(path) = rfd::FileDialog::new().add_filter("Kicad Project", &["kicad_pro"]).pick_file() {
           self.projects_file = path.to_str().unwrap().to_string();
           self.projects_folder = path.parent().expect("Why not").to_str().unwrap().to_string();
@@ -65,6 +79,7 @@ impl Ui for Plugin {
 
       if ui.button("OK").clicked() {
         self.set_projects_file(self.projects_file.clone());
+        self.set_auto_detect_project(self.auto_detect_project);
         self.set_symbol_file(self.symbol.clone());
         self.set_footprint_folder(self.footprint.clone());
         self.set_api_key(self.api_key.clone());

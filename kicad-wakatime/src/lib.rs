@@ -1,4 +1,5 @@
 use core::str;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
@@ -45,6 +46,7 @@ pub struct Plugin {
   pub file_watcher: Option<RecommendedWatcher>,
   pub projects_folder: String,
   pub projects_file: String,
+  pub auto_detect_project: bool,
   pub api_key: String,
   pub api_url: String,
   pub time: Duration,
@@ -81,6 +83,7 @@ impl Plugin {
       file_watcher: None,
       projects_folder: String::default(),
       projects_file: String::default(),
+      auto_detect_project: true,
       api_key: String::default(),
       api_url: String::default(),
       time: Duration::default(),
@@ -95,12 +98,7 @@ impl Plugin {
     if !self.first_iteration_finished {
       self.check_up_to_date()?;
       self.check_cli_installed(self.redownload)?;
-      let projects_folder = if self.projects_file == "" {
-          "".to_string()
-      } else { 
-          self.get_projects_file().parent().expect("Uh os problem").to_str().unwrap().to_string()
-      };
-      self.watch_files(projects_folder.into())?;
+      self.watch_files(self.projects_folder.clone().into())?;
       info!("Finished setting up");
     }
 
@@ -384,6 +382,112 @@ impl Plugin {
       Some(projects_file) => PathBuf::from(projects_file),
       None => PathBuf::new(),
     }
+  }
+  pub fn set_auto_detect_project(&mut self, auto_detect_project: bool) {
+    self.kicad_wakatime_config.with_section(Some("settings"))
+      .set("auto_detect_project", auto_detect_project.to_string());
+  }
+  pub fn get_auto_detect_project(&mut self) -> bool {
+    match self.kicad_wakatime_config.with_section(Some("settings")).get("auto_detect_project") {
+      Some(value) => !matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"),
+      // Auto-detection is on by default, so existing installs work without any input.
+      None => true,
+    }
+  }
+  /// Return the directories where KiCad stores its versioned settings.
+  pub fn kicad_settings_roots(&self) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    // KiCad supports overriding the base config directory.
+    if let Some(config_home) = env::var_os("KICAD_CONFIG_HOME") {
+      roots.push(PathBuf::from(config_home));
+    }
+    #[cfg(target_os = "macos")]
+    {
+      if let Some(home_dir) = home::home_dir() {
+        roots.push(home_dir.join("Library").join("Preferences").join("kicad"));
+      }
+    }
+    #[cfg(windows)]
+    {
+      if let Some(appdata) = env::var_os("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("kicad"));
+      }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+      let config_home = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home::home_dir().map(|home_dir| home_dir.join(".config")));
+      if let Some(config_home) = config_home {
+        roots.push(config_home.join("kicad"));
+      }
+      // Flatpak keeps its own config tree.
+      if let Some(home_dir) = home::home_dir() {
+        roots.push(
+          home_dir.join(".var").join("app").join("org.kicad.KiCad")
+            .join("config").join("kicad")
+        );
+      }
+    }
+    roots
+  }
+  /// Return KiCad's `kicad.json` files, newest settings first.
+  pub fn kicad_settings_files(&self) -> Vec<PathBuf> {
+    let mut settings_files = Vec::new();
+    for root in self.kicad_settings_roots() {
+      let Ok(entries) = fs::read_dir(&root) else { continue; };
+      for entry in entries.flatten() {
+        let version_dir = entry.path();
+        if !version_dir.is_dir() { continue; }
+        let kicad_json = version_dir.join("kicad.json");
+        if kicad_json.is_file() {
+          settings_files.push(kicad_json);
+          continue;
+        }
+        // Older KiCad versions stored the same information in kicad_common.json.
+        let kicad_common_json = version_dir.join("kicad_common.json");
+        if kicad_common_json.is_file() {
+          settings_files.push(kicad_common_json);
+        }
+      }
+    }
+    // The most recently written settings file belongs to the KiCad version
+    // that was used last, so prefer it.
+    settings_files.sort_by_key(|path| {
+      Reverse(fs::metadata(path).and_then(|metadata| metadata.modified()).ok())
+    });
+    settings_files
+  }
+  /// Return the most recent project from KiCad's own recent files list.
+  pub fn discover_kicad_project(&self) -> Option<PathBuf> {
+    for settings_file in self.kicad_settings_files() {
+      let Ok(contents) = fs::read_to_string(&settings_file) else { continue; };
+      let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        warn!("Could not parse KiCad settings file {}", settings_file.display());
+        continue;
+      };
+      for project in recent_projects_from_kicad_settings(&json) {
+        if project.extension().and_then(|extension| extension.to_str()) == Some("kicad_pro")
+          && project.is_file()
+        {
+          return Some(project);
+        }
+      }
+    }
+    None
+  }
+  /// Point the plugin at the most recent KiCad project. Returns `false` if no
+  /// recent project could be found.
+  pub fn use_most_recent_kicad_project(&mut self) -> bool {
+    let Some(project) = self.discover_kicad_project() else {
+      return false;
+    };
+    info!("Using most recent KiCad project: {}", project.display());
+    self.projects_folder = project.parent()
+      .map(|folder| folder.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    self.projects_file = project.to_string_lossy().into_owned();
+    true
   }
   pub fn set_symbol_file(&mut self, projects_folder: String) {
     self.kicad_wakatime_config.with_section(Some("settings"))
@@ -699,6 +803,26 @@ impl Plugin {
   pub fn cli_zip_path(&self, consts: (&'static str, &'static str)) -> PathBuf {
     self.wakatime_folder_path().join(self.cli_zip_name(consts))
   }
+}
+
+/// Extract recently used project files from a KiCad settings file.
+/// `file_history` is ordered most-recent-first by KiCad, so it is checked
+/// before the list of currently open projects.
+fn recent_projects_from_kicad_settings(json: &serde_json::Value) -> Vec<PathBuf> {
+  let mut projects = Vec::new();
+  for section in ["system", "project_manager"] {
+    let Some(section) = json.get(section) else { continue; };
+    for key in ["file_history", "open_projects", "recent_projects", "recent_files"] {
+      let Some(items) = section.get(key).and_then(|value| value.as_array()) else { continue; };
+      projects.extend(items.iter().filter_map(|item| item.as_str()).map(PathBuf::from));
+    }
+  }
+  // Some KiCad versions stored the recent projects at the top level.
+  for key in ["recent_projects", "recent_files"] {
+    let Some(items) = json.get(key).and_then(|value| value.as_array()) else { continue; };
+    projects.extend(items.iter().filter_map(|item| item.as_str()).map(PathBuf::from));
+  }
+  projects
 }
 
 /// Return the current OS and ARCH.

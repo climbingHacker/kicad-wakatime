@@ -21,7 +21,7 @@ The code in the main branch should be considered unstable, as some features may 
 
 Open `kicad-wakatime` and `kicad`. Click on "settings" in kicad wakatime and enter your API key. (Should be auto-filled if you have already installed hackatime)
 
-Click on the first "select folder" button, and select your ".kicad_pro" file. Click OK!
+The plugin automatically finds your most recent project by reading KiCad's own `kicad.json` settings (the `open_projects` / `file_history` lists in KiCad's settings directory). No folder selection is needed. If you want to track a different project instead, uncheck "Auto-detect most recent project" and select its `.kicad_pro` file manually.
 
 Now go back to kicad, please make the following changes to your KiCAD settings (Control+,) to use this version of kicad-wakatime:
 
